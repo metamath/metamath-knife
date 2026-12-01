@@ -27,24 +27,15 @@ fn make_index(mut buf: &[u8]) -> Vec<u32> {
     out.push(0);
     let mut count = 0u32;
 
-    // record the running total of newlines every PAGE bytes
+    // record the running total of newlines every PAGE bytes.  Count with a
+    // plain unsigned accumulator: an earlier version summed negated `i8`s per
+    // 128-byte block, and a toolchain built it so that every block with `n`
+    // newlines counted as `256 - n`, giving line numbers far past the end of
+    // the file and a "line out of range" panic while rendering diagnostics.
     while buf.len() >= PAGE {
-        let mut page = &buf[0..PAGE];
-        buf = &buf[PAGE..];
-        // use an i8 accumulator to maximize the effectiveness of vectorization.
-        // do blocks of 128 because we don't want to overflow the i8.  count
-        // down because all vector hardware supported by Rust generates fewer
-        // instructions that way (the natural compare instructions produce 0 and
-        // -1, not 0 and 1).
-        #[allow(clippy::cast_sign_loss)]
-        while page.len() >= 128 {
-            let mut inner = 0i8;
-            for &ch in &page[0..128] {
-                inner += -i8::from(ch == b'\n');
-            }
-            page = &page[128..];
-            count += u32::from((inner as u8).wrapping_neg());
-        }
+        let (page, rest) = buf.split_at(PAGE);
+        buf = rest;
+        count += page.iter().map(|&ch| u32::from(ch == b'\n')).sum::<u32>();
         out.push(count);
     }
 
@@ -128,5 +119,67 @@ impl LineCache {
             }
         }
         buf.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::naive_bytecount)] // the naive count is the reference
+mod tests {
+    use super::{make_index, LineCache, PAGE};
+
+    /// Line (1-based) and column (1-based) of `offset`, counted directly.
+    fn naive(buf: &[u8], offset: usize) -> (u32, u32) {
+        let before = &buf[..offset];
+        let line = before.iter().filter(|&&c| c == b'\n').count() + 1;
+        let start = before
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |p| p + 1);
+        (line as u32, (offset - start + 1) as u32)
+    }
+
+    /// Buffers whose pages hold no, some, many and only newlines, so that a
+    /// per-block miscount (such as `256 - n` for a block of `n` newlines)
+    /// cannot go unnoticed.
+    fn samples() -> Vec<Vec<u8>> {
+        let mut mixed = Vec::new();
+        for i in 0..400 {
+            mixed.extend_from_slice(format!("line {i} $( filler $)\n").as_bytes());
+            mixed.extend(std::iter::repeat_n(b'\n', i % 7));
+        }
+        vec![
+            Vec::new(),
+            b"no newline at all".to_vec(),
+            vec![b'x'; 3 * PAGE + 17],
+            vec![b'\n'; 3 * PAGE + 17],
+            (0..5 * PAGE)
+                .map(|i| if i % 2 == 0 { b'\n' } else { b'a' })
+                .collect(),
+            mixed,
+        ]
+    }
+
+    #[test]
+    fn index_counts_newlines_per_page() {
+        for buf in samples() {
+            let index = make_index(&buf);
+            assert_eq!(index.len(), buf.len() / PAGE + 1);
+            for (page, &count) in index.iter().enumerate() {
+                let expected = buf[..page * PAGE].iter().filter(|&&c| c == b'\n').count();
+                assert_eq!(count as usize, expected, "page {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_offset_and_to_offset_match_naive_count() {
+        for buf in samples() {
+            let mut lc = LineCache::default();
+            for offset in 0..buf.len() {
+                let (line, col) = lc.from_offset(&buf, offset);
+                assert_eq!((line, col), naive(&buf, offset), "offset {offset}");
+                assert_eq!(lc.to_offset(&buf, line), offset + 1 - col as usize);
+            }
+        }
     }
 }
