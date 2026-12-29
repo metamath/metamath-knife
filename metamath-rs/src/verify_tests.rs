@@ -20,8 +20,8 @@ fn issue_163() {
         $d x y $.",
     );
 
-    assert!(db.parse_result().parse_diagnostics().is_empty());
-    assert!(db.verify_pass().diagnostics().is_empty());
+    assert_matches!(*db.parse_result().parse_diagnostics(), []);
+    assert_matches!(*db.verify_pass().diagnostics(), []);
 
     db = mkdb(
         b"$c term |- R $.
@@ -35,7 +35,7 @@ fn issue_163() {
         R-id $p |- x R x $= x-term x-term R-any $.",
     );
 
-    assert!(db.parse_result().parse_diagnostics().is_empty());
+    assert_matches!(*db.parse_result().parse_diagnostics(), []);
     assert_matches!(
         *db.verify_pass().diagnostics(),
         [(_, Diagnostic::ProofDvViolation)]
